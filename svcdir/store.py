@@ -31,12 +31,14 @@ import os
 import re
 import secrets
 import sqlite3
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import quote
 
 from .errors import (
     BackupNameTaken,
@@ -48,6 +50,7 @@ from .errors import (
     InputError,
     NotFoundError,
     RestoreInProgress,
+    StorageUnavailable,
 )
 
 SCHEMA_VERSION = 1
@@ -56,6 +59,19 @@ MAX_SERVICES = 5000
 MAX_ADDRESS_LENGTH = 512
 MAX_BACKUP_NAME_LENGTH = 64
 MAX_NOTE_LENGTH = 200
+
+# Identity bookkeeping on the data volume.
+#
+# ``MARKER_FORMAT`` is the marker file schema; the marker (not the database)
+# survives a moved-away database and lets the store tell three situations
+# apart without ever creating a replacement file:
+#   * a genuinely fresh volume (no marker, no database) -> build a new one;
+#   * a volume whose database was removed (marker, no database) -> 503;
+#   * a foreign database dropped at the path (instance id mismatch) -> 503.
+MARKER_FORMAT = "svcdir-marker-v1"
+MARKER_STATE_INITIALIZING = "initializing"
+MARKER_STATE_READY = "ready"
+INSTANCE_ID_RE = re.compile(r"[0-9a-f]{32}\Z")
 
 SERVICE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
 DIGEST_RE = re.compile(r"[0-9a-f]{64}\Z")
@@ -142,6 +158,28 @@ def _translate_db_error(exc: sqlite3.Error) -> DirectoryError:
     message = str(exc).lower()
     if "locked" in message or "busy" in message:
         return DatabaseBusy()
+    # Read-only connection probing a database whose file is gone, a foreign
+    # file that is not SQLite, or an I/O failure on the volume.
+    if isinstance(exc, sqlite3.OperationalError):
+        if "unable to open" in message or "no such file" in message:
+            return StorageUnavailable(
+                "database_missing",
+                "目录数据库文件缺失：数据卷上找不到本实例的 SQLite 库，"
+                "服务不会自动补建空库，请把原数据库文件放回原位后刷新页面",
+            )
+        if "disk i/o" in message or "i/o error" in message:
+            return StorageUnavailable(
+                "database_io_error",
+                "目录数据库所在数据卷发生 I/O 错误，暂时无法访问",
+            )
+    if isinstance(exc, sqlite3.DatabaseError) and (
+        "file is not a database" in message or "file is encrypted" in message
+    ):
+        return StorageUnavailable(
+            "database_unreadable",
+            "目录数据库文件无法识别（不是有效的 SQLite 数据库或已损坏），"
+            "服务拒绝写入该文件，请检查数据卷上的文件是否被替换",
+        )
     return DatabaseError()
 
 
@@ -204,37 +242,141 @@ class DirectoryStore:
         *,
         timeout: float = 15.0,
         restore_lease_seconds: float = 30.0,
+        probe_interval: float = 1.0,
         hooks: dict[str, Callable[[dict], None]] | None = None,
     ) -> None:
         self.db_path = str(db_path)
         self._timeout = max(1.0, float(timeout))
         self._lease_seconds = max(0.1, float(restore_lease_seconds))
+        # How long a successful identity probe (and, for the same brief window,
+        # a failed one) is cached before re-checking the volume.
+        self._probe_interval = max(0.0, float(probe_interval))
         self._hooks = dict(hooks or {})
         self._init_lock = threading.RLock()
-        self._initialized = False
+        self._health: dict[str, str] | None = None
+        self._health_ts = 0.0
+        self._last_failure: StorageUnavailable | None = None
+        self._last_failure_ts = 0.0
 
-    # -- infrastructure ---------------------------------------------------
+    # -- identity marker --------------------------------------------------
 
-    def _ensure_ready(self) -> None:
-        if self._initialized:
-            return
-        with self._init_lock:
-            if not self._initialized:
-                self.initialize()
+    def _marker_path(self) -> str:
+        return self.db_path + ".marker.json"
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(
-            self.db_path, timeout=self._timeout, isolation_level=None
+    def _database_sidecars(self) -> list[str]:
+        return [self.db_path, self.db_path + "-wal", self.db_path + "-shm"]
+
+    def _write_marker(self, state: str, instance_id: str) -> None:
+        """Atomically publish volume identity next to the database."""
+        payload = {
+            "format": MARKER_FORMAT,
+            "state": state,
+            "instance_id": instance_id,
+            "schema_version": SCHEMA_VERSION,
+            "database": os.path.basename(self.db_path),
+            "updated_at": _utc_now_iso(),
+        }
+        marker = Path(self._marker_path())
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=marker.name + ".", suffix=".tmp", dir=str(marker.parent)
         )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, ensure_ascii=False, sort_keys=True)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_name, marker)
+            # Durably persist the rename so a crash cannot leave the volume
+            # without the identity it just built a database for.
+            with contextlib.suppress(OSError):
+                dir_fd = os.open(str(marker.parent), os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
+            raise
+
+    def _read_marker(self) -> dict | None:
+        try:
+            with open(self._marker_path(), encoding="utf-8") as fh:
+                data = json.load(fh)
+        except FileNotFoundError:
+            return None
+        except (OSError, json.JSONDecodeError) as exc:
+            raise StorageUnavailable(
+                "marker_unreadable",
+                "实例身份标记文件无法读取或已损坏：为避免误用数据卷上的数据库，"
+                "服务已停用目录操作，请检查数据卷",
+                details=[f"标记文件: {self._marker_path()}", str(exc)],
+            )
+        if not isinstance(data, dict) or data.get("format") != MARKER_FORMAT:
+            raise StorageUnavailable(
+                "marker_unreadable",
+                "实例身份标记文件格式无法识别：为避免误用数据卷上的数据库，服务已停用目录操作",
+                details=[f"标记文件: {self._marker_path()}"],
+            )
+        return data
+
+    def _purge_database_files(self) -> None:
+        """Remove leftovers of an interrupted fresh build on our own volume."""
+        for name in self._database_sidecars():
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(name)
+
+    # -- connections ------------------------------------------------------
+
+    def _uri(self, mode: str) -> str:
+        # file: URI with an absolute, percent-encoded path so non-ASCII and
+        # special characters stay unambiguous.
+        return "file:" + quote(os.path.abspath(self.db_path), safe="/") + f"?mode={mode}"
+
+    def _connect(self, *, writable: bool, create: bool = False) -> sqlite3.Connection:
+        # Read-only probes and ordinary writes never carry a create flag: if
+        # the database file has been moved away, opening fails instead of
+        # silently materializing an empty database.  ``rwc`` is used only by
+        # the explicit fresh-build path.
+        if create:
+            mode = "rwc"
+        else:
+            mode = "rw" if writable else "ro"
+        try:
+            conn = sqlite3.connect(
+                self._uri(mode), timeout=self._timeout, isolation_level=None, uri=True
+            )
+        except sqlite3.Error as exc:
+            raise _translate_db_error(exc) from exc
         conn.row_factory = sqlite3.Row
         conn.execute(f"PRAGMA busy_timeout={int(self._timeout * 1000)}")
         conn.execute("PRAGMA foreign_keys=ON")
-        conn.execute("PRAGMA synchronous=FULL")
+        if writable:
+            conn.execute("PRAGMA synchronous=FULL")
+        else:
+            conn.execute("PRAGMA query_only=ON")
         return conn
+
+    def _probe_database_identity(self) -> tuple[str | None, str | None]:
+        """Read (instance_id, schema_version) through a read-only connection."""
+        conn = self._connect(writable=False)
+        try:
+            has_meta = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'"
+            ).fetchone()
+            if has_meta is None:
+                return None, None
+            return (
+                self._meta_get(conn, "instance_id"),
+                self._meta_get(conn, "schema_version"),
+            )
+        finally:
+            conn.close()
 
     @contextlib.contextmanager
     def _txn(self, write: bool):
-        conn = self._connect()
+        conn = self._connect(writable=write)
         try:
             try:
                 conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
@@ -258,22 +400,268 @@ class DirectoryStore:
         finally:
             conn.close()
 
+    # -- health probing ---------------------------------------------------
+
+    def _degrade(self, exc: StorageUnavailable) -> StorageUnavailable:
+        self._health = None
+        self._last_failure = exc
+        self._last_failure_ts = time.monotonic()
+        return exc
+
+    def _require_storage(self) -> None:
+        """Gate every request on the database still being *this* instance's.
+
+        The probe is read-only and therefore can never create a replacement
+        file.  Results are cached for a short interval; failures are retried
+        at the same cadence, so restoring the original database file heals
+        the service on the next request without a restart.
+        """
+        now = time.monotonic()
+        with self._init_lock:
+            if self._health is not None and now - self._health_ts < self._probe_interval:
+                return
+            if (
+                self._health is None
+                and self._last_failure is not None
+                and now - self._last_failure_ts < self._probe_interval
+            ):
+                raise self._last_failure
+            try:
+                self._probe_locked()
+            except StorageUnavailable as exc:
+                raise self._degrade(exc)
+
+    def _probe_locked(self) -> None:
+        marker = self._read_marker()  # raises StorageUnavailable if corrupt
+        if marker is None:
+            # No identity on this volume yet: either a genuinely fresh volume
+            # or initialization that died before publishing its marker.  Both
+            # are safe to (re)build because no ready instance ever lived here.
+            #
+            # The probe itself stays read-only: when the mount point does not
+            # even exist, fail closed instead of creating directories/files.
+            parent = Path(self.db_path).parent
+            if str(parent) not in ("", ".") and not parent.is_dir():
+                raise StorageUnavailable(
+                    "database_missing",
+                    "数据卷挂载点不存在：服务不会自动创建数据目录或空数据库，"
+                    "请确认数据卷已正确挂载后重试",
+                )
+            self.initialize()
+            if self._health is None:
+                # initialize() degraded rather than built: surface the reason.
+                assert self._last_failure is not None
+                raise self._last_failure
+            return
+
+        state = marker.get("state")
+        instance_id = marker.get("instance_id")
+        if not (
+            isinstance(instance_id, str)
+            and INSTANCE_ID_RE.fullmatch(instance_id)
+            and state in (MARKER_STATE_READY, MARKER_STATE_INITIALIZING)
+        ):
+            raise StorageUnavailable(
+                "marker_unreadable",
+                "实例身份标记内容不完整：为避免误用数据卷上的数据库，服务已停用目录操作",
+                details=[f"标记文件: {self._marker_path()}"],
+            )
+
+        if not os.path.exists(self.db_path):
+            if state == MARKER_STATE_INITIALIZING:
+                # Interrupted build, database file gone: retry on same volume.
+                self.initialize()
+                if self._health is None:
+                    assert self._last_failure is not None
+                    raise self._last_failure
+                return
+            raise StorageUnavailable(
+                "database_missing",
+                "目录数据库文件缺失：数据卷上找不到本实例的 SQLite 库，"
+                "服务不会自动补建空库，请把原数据库文件放回原位后刷新页面",
+            )
+
+        try:
+            db_instance, schema_row = self._probe_database_identity()
+        except sqlite3.Error as exc:
+            raise _translate_db_error(exc) from exc
+
+        if state == MARKER_STATE_INITIALIZING:
+            if db_instance == instance_id and schema_row == str(SCHEMA_VERSION):
+                # The build actually completed; only the ready marker was lost.
+                self._write_marker(MARKER_STATE_READY, instance_id)
+            else:
+                # Half-built foreign/partial file on our own marker: rebuild.
+                self.initialize()
+                if self._health is None:
+                    assert self._last_failure is not None
+                    raise self._last_failure
+                return
+        else:
+            if db_instance is None:
+                raise StorageUnavailable(
+                    "database_unreadable",
+                    "该路径上的文件不包含 svcdir 目录数据（缺少实例身份信息），"
+                    "服务拒绝把它当作目录库读取或写入",
+                )
+            if db_instance != instance_id:
+                raise StorageUnavailable(
+                    "database_identity_mismatch",
+                    "数据卷上的数据库属于另一个 svcdir 实例（身份标识不匹配）："
+                    "服务拒绝读取或写入该库，请换回本实例的原数据库文件后刷新页面",
+                )
+            if schema_row != str(SCHEMA_VERSION):
+                raise StorageUnavailable(
+                    "schema_incompatible",
+                    f"数据库 schema 版本不兼容：本服务期望 {SCHEMA_VERSION}，"
+                    f"数据库实际为 {schema_row}，请使用匹配版本的镜像",
+                )
+        self._health = {"instance_id": instance_id, "state": MARKER_STATE_READY}
+        self._health_ts = time.monotonic()
+        self._last_failure = None
+
+    # -- initialization ---------------------------------------------------
+
     def initialize(self) -> None:
+        """Make the volume ready, or degrade while keeping the web app up.
+
+        Operational storage faults are recorded rather than raised, so the
+        process still starts: ``/healthz`` and the directory API answer 503
+        with a precise reason while the HTML home page remains reachable.
+        """
+        with self._init_lock:
+            try:
+                self._initialize_locked()
+            except StorageUnavailable as exc:
+                self._degrade(exc)
+                return
+        with contextlib.suppress(StorageUnavailable):
+            self.recover_stale_restore()
+
+    def _mark_ready(self, instance_id: str) -> None:
+        self._health = {"instance_id": instance_id, "state": MARKER_STATE_READY}
+        self._health_ts = time.monotonic()
+        self._last_failure = None
+
+    def _initialize_locked(self) -> None:
+        marker = self._read_marker()
+        if marker is not None and marker.get("state") == MARKER_STATE_READY:
+            self._verify_ready_marker_locked(marker)
+            return
+
         path = Path(self.db_path)
         if path.parent and str(path.parent) not in ("", "."):
             path.parent.mkdir(parents=True, exist_ok=True)
-        conn = self._connect()
+
+        if marker is None:
+            if os.path.exists(self.db_path):
+                # A database without our marker: either a volume written by a
+                # pre-marker release (upgrade: adopt and preserve data) or a
+                # non-svcdir file (reject).
+                self._adopt_legacy_or_reject_locked()
+                return
+            instance_id = secrets.token_hex(16)
+        else:
+            if marker.get("state") != MARKER_STATE_INITIALIZING or not INSTANCE_ID_RE.fullmatch(
+                str(marker.get("instance_id", ""))
+            ):
+                raise StorageUnavailable(
+                    "marker_unreadable",
+                    "实例身份标记内容不完整或状态无法识别，为避免误用数据卷上的数据库，"
+                    "服务已停用目录操作",
+                    details=[f"标记文件: {self._marker_path()}"],
+                )
+            # Initialization was interrupted.  The marker is ours, so every
+            # leftover database file is a partial build that must be retried
+            # on the same volume.
+            instance_id = str(marker["instance_id"])
+            if os.path.exists(self.db_path):
+                try:
+                    db_instance, schema_row = self._probe_database_identity()
+                except (StorageUnavailable, sqlite3.Error):
+                    # Garbage/half-built file from the interrupted attempt:
+                    # purge and rebuild on this same volume.
+                    db_instance, schema_row = None, None
+                if db_instance == instance_id and schema_row == str(SCHEMA_VERSION):
+                    self._write_marker(MARKER_STATE_READY, instance_id)
+                    self._mark_ready(instance_id)
+                    return
+            self._purge_database_files()
+
+        self._build_fresh_locked(instance_id)
+
+    def _verify_ready_marker_locked(self, marker: dict) -> None:
+        instance_id = str(marker["instance_id"])
+        if not os.path.exists(self.db_path):
+            raise StorageUnavailable(
+                "database_missing",
+                "目录数据库文件缺失：数据卷上找不到本实例的 SQLite 库，"
+                "服务不会自动补建空库，请把原数据库文件放回原位后刷新页面",
+            )
+        try:
+            db_instance, schema_row = self._probe_database_identity()
+        except sqlite3.Error as exc:
+            raise _translate_db_error(exc) from exc
+        if db_instance is None:
+            raise StorageUnavailable(
+                "database_unreadable",
+                "目录数据库文件无法识别（不是有效的 svcdir SQLite 库或已损坏），"
+                "服务拒绝把它当作目录库读取或写入",
+            )
+        if db_instance != instance_id:
+            raise StorageUnavailable(
+                "database_identity_mismatch",
+                "数据卷上的数据库属于另一个 svcdir 实例（身份标识不匹配）："
+                "服务拒绝读取或写入该库，请换回本实例的原数据库文件后刷新页面",
+            )
+        if schema_row != str(SCHEMA_VERSION):
+            raise StorageUnavailable(
+                "schema_incompatible",
+                f"数据库 schema 版本不兼容：本服务期望 {SCHEMA_VERSION}，"
+                f"数据库实际为 {schema_row}，请使用匹配版本的镜像",
+            )
+        self._mark_ready(instance_id)
+
+    def _adopt_legacy_or_reject_locked(self) -> None:
+        try:
+            db_instance, schema_row = self._probe_database_identity()
+        except sqlite3.Error as exc:
+            raise _translate_db_error(exc) from exc
+        if db_instance is None and schema_row is None:
+            raise StorageUnavailable(
+                "database_unreadable",
+                "该路径上的文件不包含 svcdir 目录数据，服务拒绝把它当作目录库使用，"
+                "也不会在该位置补建空库",
+            )
+        if schema_row != str(SCHEMA_VERSION):
+            raise StorageUnavailable(
+                "schema_incompatible",
+                f"数据库 schema 版本不兼容：本服务期望 {SCHEMA_VERSION}，"
+                f"数据库实际为 {schema_row}，请使用匹配版本的镜像",
+            )
+        # Upgrade path: a database created by an older release has no marker.
+        # Preserve every row; only publish identity bookkeeping.
+        if db_instance is not None and INSTANCE_ID_RE.fullmatch(db_instance):
+            instance_id = db_instance
+        else:
+            instance_id = secrets.token_hex(16)
+            with self._txn(write=True) as conn:
+                self._meta_set(conn, "instance_id", instance_id)
+        self._write_marker(MARKER_STATE_READY, instance_id)
+        self._mark_ready(instance_id)
+
+    def _build_fresh_locked(self, instance_id: str) -> None:
+        # The initializing marker is the durable "initialization in progress"
+        # record: a crash leaves it behind and the next start retries on the
+        # same volume instead of guessing.
+        self._write_marker(MARKER_STATE_INITIALIZING, instance_id)
+        # The single place in the codebase allowed to create a database file.
+        conn = self._connect(writable=True, create=True)
         try:
             try:
                 conn.execute("PRAGMA journal_mode=WAL")
-            except sqlite3.Error as exc:
-                raise _translate_db_error(exc) from exc
-            try:
                 conn.execute("BEGIN IMMEDIATE")
-            except sqlite3.Error as exc:
-                raise _translate_db_error(exc) from exc
-            try:
-                self._create_or_check_schema(conn)
+                self._create_schema(conn, instance_id)
                 conn.execute("COMMIT")
             except BaseException as exc:
                 with contextlib.suppress(sqlite3.Error):
@@ -283,24 +671,21 @@ class DirectoryStore:
                 raise
         finally:
             conn.close()
-        with self._init_lock:
-            self._initialized = True
-        # A previous process may have died mid-restore.  Its lease is either
-        # still live (another worker owns it) or expired and safe to reclaim.
-        self.recover_stale_restore()
+        # Read-only self-check before declaring the volume ready.
+        try:
+            db_instance, schema_row = self._probe_database_identity()
+        except sqlite3.Error as exc:
+            raise _translate_db_error(exc) from exc
+        if db_instance != instance_id or schema_row != str(SCHEMA_VERSION):
+            raise StorageUnavailable(
+                "database_unreadable",
+                "新建目录数据库自检失败（身份或 schema 不匹配），已保留初始化标记，"
+                "下次启动将在同一数据卷重试",
+            )
+        self._write_marker(MARKER_STATE_READY, instance_id)
+        self._mark_ready(instance_id)
 
-    def _create_or_check_schema(self, conn: sqlite3.Connection) -> None:
-        has_meta = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'"
-        ).fetchone()
-        if has_meta:
-            row = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
-            if row is None or str(row["value"]) != str(SCHEMA_VERSION):
-                raise RuntimeError(
-                    f"数据库 schema 版本不兼容：期望 {SCHEMA_VERSION}，实际 "
-                    f"{None if row is None else row['value']}"
-                )
-            return
+    def _create_schema(self, conn: sqlite3.Connection, instance_id: str) -> None:
         conn.execute(
             "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
         )
@@ -345,6 +730,7 @@ class DirectoryStore:
         )
         initial_version = int(cur.lastrowid)
         self._meta_set(conn, "schema_version", str(SCHEMA_VERSION))
+        self._meta_set(conn, "instance_id", instance_id)
         self._meta_set(conn, "current_version", str(initial_version))
         self._meta_set(conn, "restore_state", "idle")
 
@@ -522,12 +908,12 @@ class DirectoryStore:
     # -- public reads -----------------------------------------------------
 
     def resolve(self, name: str | None = None) -> dict:
-        self._ensure_ready()
+        self._require_storage()
         with self.read_view() as view:
             return view.resolve(name)
 
     def list_backups(self) -> list[dict]:
-        self._ensure_ready()
+        self._require_storage()
         with self._txn(write=False) as conn:
             rows = conn.execute(
                 "SELECT name, version_id, created_at, digest, entry_count "
@@ -546,7 +932,7 @@ class DirectoryStore:
 
     def snapshot(self) -> dict:
         """Coherent view used by the HTML page and ``/api/state``."""
-        self._ensure_ready()
+        self._require_storage()
         with self._txn(write=False) as conn:
             version = self._current_version(conn)
             rows = self._entries(conn, version)
@@ -575,7 +961,7 @@ class DirectoryStore:
         }
 
     def ping(self) -> None:
-        self._ensure_ready()
+        self._require_storage()
         with self._txn(write=False) as conn:
             conn.execute("SELECT 1")
 
@@ -586,7 +972,7 @@ class DirectoryStore:
         A query request that started before a restore committed keeps seeing
         exactly one complete version, even if it re-reads rows after the switch.
         """
-        self._ensure_ready()
+        self._require_storage()
         with self._txn(write=False) as conn:
             yield _PinnedView(conn, self)
 
@@ -596,7 +982,7 @@ class DirectoryStore:
         svc = validate_service_name(service)
         addr = validate_address(address)
         clean_note = _clean_note(note)
-        self._ensure_ready()
+        self._require_storage()
         with self._txn(write=True) as conn:
             self._require_writable(conn)
             previous = self._current_version(conn)
@@ -626,7 +1012,7 @@ class DirectoryStore:
 
     def delete(self, service: Any) -> dict:
         svc = validate_service_name(service)
-        self._ensure_ready()
+        self._require_storage()
         with self._txn(write=True) as conn:
             self._require_writable(conn)
             previous = self._current_version(conn)
@@ -649,7 +1035,7 @@ class DirectoryStore:
 
     def create_backup(self, name: Any) -> dict:
         backup_name = validate_backup_name(name)
-        self._ensure_ready()
+        self._require_storage()
         with self._txn(write=True) as conn:
             if conn.execute("SELECT 1 FROM backups WHERE name=?", (backup_name,)).fetchone():
                 raise BackupNameTaken(f"备份名称已存在: {backup_name}")
@@ -677,7 +1063,7 @@ class DirectoryStore:
 
     def validate_backup(self, name: Any) -> dict:
         backup_name = validate_backup_name(name)
-        self._ensure_ready()
+        self._require_storage()
         with self._txn(write=False) as conn:
             result = self._validate_backup(conn, backup_name)
         return {
@@ -753,7 +1139,7 @@ class DirectoryStore:
 
     def recover_stale_restore(self) -> bool:
         """Clear an abandoned restore marker whose owner is gone."""
-        self._ensure_ready()
+        self._require_storage()
         with self._txn(write=True) as conn:
             if self._restore_state(conn) == "restoring" and self._restore_is_stale(conn):
                 self._clear_restore(conn)
@@ -788,7 +1174,7 @@ class DirectoryStore:
 
     def restore_backup(self, name: Any) -> dict:
         backup_name = validate_backup_name(name)
-        self._ensure_ready()
+        self._require_storage()
         owner = secrets.token_hex(16)
         now = time.time()
         stop_event = threading.Event()

@@ -14,10 +14,26 @@
 </header>
 
 <main>
+  {% if fault %}
+  <div class="flash bad" role="alert">
+    <strong>目录不可用（HTTP 503 · <span class="mono">{{ fault.code }}</span>）</strong>
+    <p>{{ fault.message }}</p>
+    {% if fault.details %}
+    <ul class="fault-details">
+      {% for d in fault.details %}<li class="mono small">{{ d }}</li>{% endfor %}
+    </ul>
+    {% endif %}
+    <p class="small muted">
+      健康检查 <span class="mono">/healthz</span> 与目录 API 现均返回 503；本页面仍可打开。
+      所有改址、删除、创建备份与恢复操作已停用。排除故障后<strong>直接刷新本页即可恢复</strong>，无需重启服务。
+    </p>
+  </div>
+  {% endif %}
+
   {% if message %}<div class="flash ok" role="status">{{ message }}</div>{% endif %}
   {% if error %}<div class="flash bad" role="alert">{{ error }}</div>{% endif %}
 
-  {% if state.restore.state == 'restoring' %}
+  {% if state and state.restore.state == 'restoring' %}
   <div class="flash warn" role="alert">
     正在从备份 <strong>{{ state.restore.backup }}</strong> 恢复。
     此期间查询仍返回当前完整目录，新的修改会被拒绝。
@@ -25,57 +41,77 @@
   {% endif %}
 
   <section class="card">
-    <h2>当前目录 <span class="badge">版本 {{ state.version }} · {{ state.count }} 项</span></h2>
-    {% if state.services %}
-    <table>
-      <thead><tr><th>服务名</th><th>目标地址</th><th></th></tr></thead>
-      <tbody>
-      {% for row in state.services %}
-        <tr>
-          <td class="mono">{{ row.service }}</td>
-          <td class="mono">{{ row.address }}</td>
-          <td class="right">
-            <form method="post" action="{{ url_for('form_delete', service=row.service) }}"
-                  data-confirm="确认删除 {name}？" data-name="{{ row.service }}">
-              <button class="danger" type="submit">删除</button>
-            </form>
-          </td>
-        </tr>
-      {% endfor %}
-      </tbody>
-    </table>
+    <h2>当前目录
+      {% if state %}
+      <span class="badge">版本 {{ state.version }} · {{ state.count }} 项</span>
+      {% else %}
+      <span class="badge badge-fault">不可用</span>
+      {% endif %}
+    </h2>
+    {% if state %}
+      {% if state.services %}
+      <table>
+        <thead><tr><th>服务名</th><th>目标地址</th><th></th></tr></thead>
+        <tbody>
+        {% for row in state.services %}
+          <tr>
+            <td class="mono">{{ row.service }}</td>
+            <td class="mono">{{ row.address }}</td>
+            <td class="right">
+              <form method="post" action="{{ url_for('form_delete', service=row.service) }}"
+                    data-confirm="确认删除 {name}？" data-name="{{ row.service }}">
+                <button class="danger" type="submit">删除</button>
+              </form>
+            </td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+      {% else %}
+      <p class="muted">目录为空。请在下方添加服务。</p>
+      {% endif %}
     {% else %}
-    <p class="muted">目录为空。请在下方添加服务。</p>
+    <p class="muted">无法读取当前目录：数据卷上的数据库缺失、身份不匹配或已损坏。请按上方提示排除故障后刷新页面。</p>
     {% endif %}
   </section>
 
-  <section class="card">
-    <h2>新增 / 修改服务</h2>
-    <form method="post" action="{{ url_for('form_upsert') }}" class="grid">
+  <section class="card{% if not state %} disabled-card{% endif %}">
+    <h2>新增 / 修改服务
+      {% if not state %}<span class="badge badge-fault">已停用</span>{% endif %}
+    </h2>
+    <form method="post" action="{{ url_for('form_upsert') }}" class="grid"
+          {% if not state %}inert aria-disabled="true"{% endif %}>
       <label>服务名
-        <input name="service" required maxlength="128" placeholder="orders-api">
+        <input name="service" required maxlength="128" placeholder="orders-api"
+               {% if not state %}disabled{% endif %}>
       </label>
       <label>目标地址
-        <input name="address" required maxlength="512" placeholder="10.0.0.12:8080">
+        <input name="address" required maxlength="512" placeholder="10.0.0.12:8080"
+               {% if not state %}disabled{% endif %}>
       </label>
       <label>备注（可选）
-        <input name="note" maxlength="200" placeholder="变更原因">
+        <input name="note" maxlength="200" placeholder="变更原因"
+               {% if not state %}disabled{% endif %}>
       </label>
-      <button type="submit">保存</button>
+      <button type="submit" {% if not state %}disabled{% endif %}>保存</button>
     </form>
   </section>
 
-  <section class="card">
-    <h2>命名备份</h2>
-    <form method="post" action="{{ url_for('form_create_backup') }}" class="inline">
-      <input name="name" required maxlength="64" placeholder="例如 pre-change-2026-11-18">
-      <button type="submit">创建备份</button>
+  <section class="card{% if not state %} disabled-card{% endif %}">
+    <h2>命名备份
+      {% if not state %}<span class="badge badge-fault">已停用</span>{% endif %}
+    </h2>
+    <form method="post" action="{{ url_for('form_create_backup') }}" class="inline"
+          {% if not state %}inert aria-disabled="true"{% endif %}>
+      <input name="name" required maxlength="64" placeholder="例如 pre-change-2026-11-18"
+             {% if not state %}disabled{% endif %}>
+      <button type="submit" {% if not state %}disabled{% endif %}>创建备份</button>
     </form>
     <p class="muted small">
       备份在创建时固定一个完整的目录版本，之后的修改不会影响它。
     </p>
 
-    {% if state.backups %}
+    {% if state and state.backups %}
     <table>
       <thead><tr><th>名称</th><th>目录版本</th><th>条目</th><th>创建时间</th><th>摘要</th><th></th></tr></thead>
       <tbody>
@@ -96,14 +132,19 @@
       {% endfor %}
       </tbody>
     </table>
-    {% else %}
+    {% elif state %}
     <p class="muted">尚无备份。</p>
+    {% else %}
+    <p class="muted">备份列表暂时无法读取，创建与恢复操作已停用。</p>
     {% endif %}
   </section>
 
   <section class="card">
     <h2>查询 API</h2>
     <p class="mono small">GET /resolve?name=&lt;服务名&gt; &nbsp;·&nbsp; GET /resolve（返回整个目录）</p>
+    {% if fault %}
+    <p class="small muted">故障期间 <span class="mono">/resolve</span> 与其他目录 API 返回 503，并附带具体故障原因。</p>
+    {% endif %}
   </section>
 </main>
 </body>

@@ -71,6 +71,22 @@ class DatabaseBusy(DirectoryError):
         super().__init__("数据库繁忙，请稍后重试")
 
 
+class StorageUnavailable(DirectoryError):
+    """The directory database is missing, foreign, or otherwise unusable.
+
+    Every variant maps to HTTP 503 so load balancers and the Docker health
+    check take the instance out of rotation.  The ``reason`` becomes the
+    machine-readable error code and explains the precise cause.
+    """
+
+    status_code = 503
+    code = "storage_unavailable"
+
+    def __init__(self, reason: str, message: str, *, details: list[str] | None = None) -> None:
+        super().__init__(message, code=reason, details=details)
+        self.reason = reason
+
+
 class DatabaseError(DirectoryError):
     status_code = 500
     code = "database_error"

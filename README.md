@@ -32,6 +32,7 @@ SVCDIR_DB=./data/directory.sqlite3 python3 -m svcdir   # 开发用内置服务�
 | --- | --- | --- |
 | `SVCDIR_DB` | `data/directory.sqlite3` | SQLite 文件路径 |
 | `SVCDIR_RESTORE_LEASE_SECONDS` | `30` | 恢复租约时长（进程异常死亡后的兜底回收上限） |
+| `SVCDIR_PROBE_INTERVAL` | `1` | 存储身份探测的缓存秒数；故障恢复最迟在该间隔后被感知 |
 | `PORT` | `8000` | 仅用于 `python -m svcdir` |
 
 ## 页面与 API
@@ -86,6 +87,47 @@ SVCDIR_DB=./data/directory.sqlite3 python3 -m svcdir   # 开发用内置服务�
 - **并发恢复。** 文件锁 + 数据库内的 `restore_state` 双重互斥，第二个恢复请求
   得到 409。
 
+## 数据卷身份与故障语义
+
+服务在数据卷上同时维护两样东西，避免「移走库后补建空库」「放进别的实例的库被
+误读误写」：
+
+- **SQLite 目录库**：`$SVCDIR_DB`（默认 `/data/directory.sqlite3`），其 `meta`
+  表内保存本实例的 `instance_id`。
+- **实例身份标记文件**：与数据库同目录的 `directory.sqlite3.marker.json`，记录
+  `instance_id`、状态（`initializing` / `ready`）与 schema 版本，采用
+  「写临时文件 + `os.replace` 原子替换 + 目录 `fsync`」发布。
+
+每次请求前都通过**只读连接**（SQLite URI `mode=ro`/`mode=rw`，从不使用隐式建库
+的默认模式）做一次身份探测，结果短时缓存。故障按原因区分，均返回 **HTTP 503**：
+
+| 原因码 | 触发条件 |
+| --- | --- |
+| `database_missing` | 标记在位但数据库文件（或挂载点）缺失/被移走 |
+| `database_identity_mismatch` | 路径上的库属于另一个 svcdir 实例（`instance_id` 不一致） |
+| `database_unreadable` | 文件不是有效的 svcdir SQLite 库、缺少身份信息或已损坏 |
+| `schema_incompatible` | 库的 schema 版本与本镜像不兼容 |
+| `marker_unreadable` | 标记文件损坏、格式或状态无法识别 |
+| `database_io_error` | 数据卷 I/O 错误 |
+
+故障期间的行为（对应需求逐条）：
+
+- **`/healthz` 与所有目录 API（`/resolve`、`/api/...`）返回 503**，JSON 体内带
+  具体原因码与中文说明；Docker 健康检查因此把容器标记为 `unhealthy`，不会再谎报
+  健康。
+- **首页 `GET /` 照常打开（200）**，进入只读降级模式：顶部展示故障原因，改址、
+  删除、创建备份、恢复四类表单全部 `disabled`/`inert` 停用。
+- **请求和重启都不会补建空库，也不会接纳错库。** 只读探测本身不创建任何文件；
+  全代码库只有显式初始化路径使用一次 `mode=rwc` 建库。
+- **放回原文件即自愈，无需重启。** 探测按 `SVCDIR_PROBE_INTERVAL` 周期重试，
+  原库归位后下一次请求恢复正常，可继续改址、查询并恢复原有的命名备份。
+- **全新数据卷仍自动建库。** 无标记且无库的卷被判定为首次使用，先原子发布
+  `initializing` 标记，再建库、自检、翻转为 `ready`。
+- **升级保留旧数据。** 有库无标记的卷视为旧版本镜像所建：校验 schema 后补齐
+  `instance_id` 与标记，目录数据与备份一行不动。
+- **初始化中断可在同一数据卷重试。** 进程在 `initializing` 阶段崩溃后，重启会
+  识别中断标记：若库已完整则补翻 `ready`，否则清理半成品文件后在原卷重建。
+
 ## 测试
 
 ```bash
@@ -112,6 +154,15 @@ python3 -m pytest -q
 - `test_api_flow` / `test_html_page_and_forms` / `test_html_escapes_hostile_names`
 - `test_api_validation_errors_are_json` / `test_edge_case_inputs_are_rejected_cleanly`
 
+数据卷身份与故障场景覆盖在 `tests/test_storage_identity.py`：
+
+- 缺库（运行时移走 / 重启后仍缺）→ 503 且绝不补建空库
+- 同格式的他实例库、非 SQLite 文件、无身份库 → 503 拒绝读写
+- 原库归位后不重启自愈，改址、查询、命名备份恢复全部恢复
+- 新卷自动建库；旧卷（有库无标记）升级保留全部数据
+- `initializing` 中断后的三种形态：无库、半成品文件、库已完成仅标记未翻转
+- 标记损坏/未知状态、挂载点缺失、探测缓存与失败重试语义
+
 ## 布局
 
 ```
@@ -125,11 +176,12 @@ Dockerfile / docker-compose.yml
 
 ## 已知限制与未完成项
 
-- **未在 Docker 中实际构建/运行。** 本环境没有 Docker（`docker` 命令不存在），
-  因此 Dockerfile 与 compose 文件只做了静态检查。应用本身已用
-  `python -m svcdir` 与 gunicorn 在真实 HTTP 上跑通。
+- **本环境没有 Docker 守护进程。** Dockerfile 与 compose 文件只做了 YAML/结构
+  静态检查；应用本身已用 `python -m svcdir` 与 gunicorn 在真实 HTTP 上跑通，
+  缺库/错库/恢复的完整序列也通过真实 gunicorn 进程端到端验证。
 - 单容器部署，恢复互斥依赖同一文件系统上的 `flock`；若把数据目录放到不支持
-  `flock` 的网络文件系统，会退化为「租约到期才算失效」。
+  `flock` 的网络文件系统，会退化为「租约到期才算失效」。标记文件的原子替换依赖
+  `os.replace`，同样要求数据卷支持 POSIX 原子 rename。
 - 备份保存在同一 SQLite 数据库中，可防止误改目录，但不能防磁盘/文件损坏；
   需要异地容灾应另行导出备份文件。
 - 未做用户认证与 HTTPS——按需求这是本地运维工具，请只在内网使用。

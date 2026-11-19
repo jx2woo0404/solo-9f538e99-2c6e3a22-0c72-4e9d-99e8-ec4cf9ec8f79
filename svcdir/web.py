@@ -7,14 +7,19 @@ from pathlib import Path
 
 from flask import Flask, jsonify, redirect, render_template, request, url_for
 
-from .errors import DirectoryError, InputError
+from .errors import DirectoryError, InputError, StorageUnavailable
 from .store import DirectoryStore
 
 
 def _store_from_env() -> DirectoryStore:
     db_path = os.environ.get("SVCDIR_DB", str(Path("data") / "directory.sqlite3"))
     lease = float(os.environ.get("SVCDIR_RESTORE_LEASE_SECONDS", "30"))
-    return DirectoryStore(db_path, restore_lease_seconds=lease)
+    probe_interval = float(os.environ.get("SVCDIR_PROBE_INTERVAL", "1"))
+    return DirectoryStore(
+        db_path,
+        restore_lease_seconds=lease,
+        probe_interval=probe_interval,
+    )
 
 
 def create_app(store: DirectoryStore | None = None, *, config: dict | None = None) -> Flask:
@@ -93,7 +98,11 @@ def create_app(store: DirectoryStore | None = None, *, config: dict | None = Non
                                error={"code": "internal_error", "message": "服务器内部错误"}), 500
 
     def _wants_json() -> bool:
-        if request.path.startswith("/api/") or request.path == "/resolve":
+        if (
+            request.path.startswith("/api/")
+            or request.path == "/resolve"
+            or request.path == "/healthz"
+        ):
             return True
         return request.accept_mimetypes["application/json"] > request.accept_mimetypes["text/html"]
 
@@ -101,6 +110,9 @@ def create_app(store: DirectoryStore | None = None, *, config: dict | None = Non
 
     @app.get("/healthz")
     def healthz():
+        # A missing/foreign/corrupt database raises StorageUnavailable (503),
+        # which the error handler renders as JSON.  The Docker HEALTHCHECK
+        # therefore flips the container to "unhealthy" instead of reporting OK.
         store.ping()
         return jsonify({"ok": True})
 
@@ -168,9 +180,21 @@ def create_app(store: DirectoryStore | None = None, *, config: dict | None = Non
 
     @app.get("/")
     def index():
-        snapshot = store.snapshot()
-        return render_template("index.html", state=snapshot, message=request.args.get("message"),
-                               error=request.args.get("error"))
+        # The HTML home page stays reachable while the database is missing or
+        # foreign: it renders in degraded mode with every mutation disabled.
+        try:
+            snapshot = store.snapshot()
+            fault = None
+        except StorageUnavailable as exc:
+            snapshot = None
+            fault = exc
+        return render_template(
+            "index.html",
+            state=snapshot,
+            fault=fault,
+            message=request.args.get("message"),
+            error=request.args.get("error"),
+        )
 
     @app.post("/services")
     def form_upsert():
